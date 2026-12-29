@@ -77,14 +77,27 @@
     return /%22count%22/.test(s) || /"count"/.test(s);
   }
 
-  /** 응답 JSON 에 유저 타임라인 구조가 있는가 */
+  /**
+   * 응답 JSON 에 유저 타임라인 구조가 있는가.
+   * - 예전: data.user.result.timeline(_v2).timeline.instructions
+   * - 2026-12 이후(relay): data.user_result_by_screen_name.result.profile_user_*_timeline.timeline.instructions
+   * 필드 이름이 또 바뀌어도 버티도록 data 아래 유저 결과의 "*timeline*" 키를 전부 훑는다.
+   */
   function hasUserTimeline(json) {
-    const user = json && json.data && json.data.user && json.data.user.result;
-    if (!user) return false;
-    const t = user.timeline_v2 || user.timeline;
-    if (!t) return false;
-    const ins = (t.timeline && t.timeline.instructions) || t.instructions;
-    return Array.isArray(ins);
+    const data = json && json.data;
+    if (!data || typeof data !== 'object') return false;
+    for (const root of Object.values(data)) {
+      const user = root && root.result;
+      if (!user || typeof user !== 'object') continue;
+      for (const key of Object.keys(user)) {
+        if (!/timeline/i.test(key)) continue;
+        const t = user[key];
+        if (!t || typeof t !== 'object') continue;
+        const ins = (t.timeline && t.timeline.instructions) || t.instructions;
+        if (Array.isArray(ins)) return true;
+      }
+    }
+    return false;
   }
 
   function inspectText(text, url, info, headers) {
@@ -94,6 +107,76 @@
     } catch (e) {
       /* noop */
     }
+  }
+
+  // ------------------------------------------- 서버 렌더링(SSR)된 첫 페이지
+
+  /**
+   * 2026-12 X 는 프로필 탭을 새로 열면 첫 페이지 타임라인을 fetch 로 받지 않고
+   * HTML 안의 <script data-graphql-request-stream> 에 실어 보낸다. 인라인 스크립트가
+   * 이걸 "x-web:graphql-request-stream" 이벤트(detail = JSON 문자열)로 넘기므로 여기서 읽는다.
+   * 항목 모양: { kind: 0, requestId, key: "<queryId><variables JSON>", name }  — 요청
+   *            { kind: 1, requestId, key, result: { kind, value } }          — 응답
+   * 이걸 놓치면 사용자가 스크롤해서 다음 페이지를 불러오기 전까지 탭이 안 잡힌다.
+   */
+  const streamNames = {};
+
+  function handleRequestStream(detail) {
+    let items;
+    try {
+      items = typeof detail === 'string' ? JSON.parse(detail) : detail;
+    } catch (e) {
+      return;
+    }
+    if (!Array.isArray(items)) return;
+
+    for (const it of items) {
+      if (!it || typeof it.key !== 'string') continue;
+      if (it.name) streamNames[it.requestId] = it.name;
+      const name = it.name || streamNames[it.requestId];
+      if (!name || !/Timeline$/.test(name)) continue;
+
+      const brace = it.key.indexOf('{');
+      if (brace <= 0) continue;
+      const queryId = it.key.slice(0, brace);
+      const variables = it.key.slice(brace);
+
+      // 응답이 같이 왔으면 구조로 확인, 요청만 있으면 이름으로 보고 (background 가 이름으로 거른다)
+      let confirmed = false;
+      if (it.result) {
+        const value = it.result.value !== undefined ? it.result.value : it.result;
+        let json = value;
+        if (typeof value === 'string') {
+          try {
+            json = JSON.parse(value);
+          } catch (e) {
+            json = null;
+          }
+        }
+        confirmed = hasUserTimeline(json);
+        if (!confirmed) continue;
+      }
+
+      const url =
+        `https://api.x.com/graphql/${queryId}/${name}?variables=` + encodeURIComponent(variables);
+      report(url, { queryId, op: name }, {}, confirmed);
+    }
+  }
+
+  try {
+    document.addEventListener(
+      'x-web:graphql-request-stream',
+      (ev) => {
+        try {
+          handleRequestStream(ev.detail);
+        } catch (e) {
+          /* noop */
+        }
+      },
+      true
+    );
+  } catch (e) {
+    /* noop */
   }
 
   // ------------------------------------------------------------ fetch

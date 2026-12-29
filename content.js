@@ -253,14 +253,38 @@
     return m ? m[1] || m[2] : null;
   }
 
+  // 마지막으로 확인된 내 아이디. relay 타임라인은 userId 대신 screenName 으로 조회하므로
+  // 이 값이 틀리면 남의 타임라인을 읽게 된다. 확실한 출처에서만 채운다.
+  let knownScreenName = null;
+
+  const RESERVED_PATHS = new Set([
+    'home', 'explore', 'notifications', 'messages', 'i', 'settings', 'compose', 'search',
+    'jobs', 'tos', 'privacy', 'login', 'logout', 'signup', 'account', 'hashtag'
+  ]);
+
   function getMyScreenName() {
+    // 1) 예전 사이드바 링크
     const link = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
     if (link) {
       const name = (link.getAttribute('href') || '').replace(/^\//, '').split('/')[0];
-      if (name) return name;
+      if (name) return (knownScreenName = name);
     }
-    const m = location.pathname.match(/^\/([A-Za-z0-9_]{1,15})(\/|$)/);
-    return m ? m[1] : null;
+    // 2026-12 웹앱엔 <header> 도 data-testid 도 없다. 본문(main) 밖의 사이드바에서 찾는다.
+    const inSidebar = (node) => !node.closest('main, article, [role="dialog"], [role="menu"]');
+
+    // 2) 사이드바(nav) 안의 단일 경로 링크 = 내 프로필 (홈·탐색 등은 예약 경로라 제외)
+    for (const a of document.querySelectorAll('nav a[href^="/"]')) {
+      if (!inSidebar(a)) continue;
+      const m = (a.getAttribute('href') || '').match(/^\/([A-Za-z0-9_]{1,15})$/);
+      if (m && !RESERVED_PATHS.has(m[1].toLowerCase())) return (knownScreenName = m[1]);
+    }
+    // 3) 계정 메뉴 버튼 안의 아바타 alt="@아이디" (언어와 무관)
+    for (const img of document.querySelectorAll('button img[alt^="@"]')) {
+      if (!inSidebar(img)) continue;
+      const m = (img.getAttribute('alt') || '').match(/^@([A-Za-z0-9_]{1,15})$/);
+      if (m) return (knownScreenName = m[1]);
+    }
+    return knownScreenName;
   }
 
   /** 페이지가 로드한 X 번들 스크립트 목록 */
@@ -381,7 +405,7 @@
    * 브라우저가 실제로 보낸 요청 URL 을 재사용하고 variables 만 갈아끼운다.
    * (features / fieldToggles 는 X 가 수시로 바꾸므로 그대로 쓰는 게 가장 안전)
    */
-  function buildTimelineUrl(sampleUrl, userId, cursor, count) {
+  function buildTimelineUrl(sampleUrl, userId, screenName, cursor, count) {
     const url = new URL(sampleUrl, location.origin);
     let variables = {};
     try {
@@ -389,11 +413,20 @@
     } catch (e) {
       variables = {};
     }
-    variables.userId = String(userId);
+    // 예전 API 는 userId, 2026-12 relay API 는 screenName 으로 대상을 고른다.
+    // 캡처한 URL 에 있던 쪽만 갈아끼운다 (없는 변수를 넣으면 검증 오류가 난다).
+    if ('screenName' in variables) {
+      if (!screenName) throw new Error('내 아이디(screenName)를 확인할 수 없습니다. x.com 페이지를 새로고침하세요.');
+      variables.screenName = screenName;
+    } else {
+      variables.userId = String(userId);
+    }
     variables.count = count;
     if (cursor) variables.cursor = cursor;
     else delete variables.cursor;
-    if (variables.includePromotedContent === undefined) variables.includePromotedContent = false;
+    if (!('screenName' in variables) && variables.includePromotedContent === undefined) {
+      variables.includePromotedContent = false;
+    }
     url.searchParams.set('variables', JSON.stringify(variables));
     url.searchParams.set('__rc', '1'); // 우리가 보낸 요청 표시 (재캡처 방지)
     return url.toString();
@@ -401,7 +434,7 @@
 
   async function fetchTimeline(ctx, kind, cursor, count) {
     const entry = ctx.session.timelines[kind];
-    const url = buildTimelineUrl(entry.url, ctx.userId, cursor, count);
+    const url = buildTimelineUrl(entry.url, ctx.userId, ctx.myScreenName, cursor, count);
     const res = await fetch(url, {
       method: 'GET',
       headers: buildHeaders(ctx.session, entry.op),
@@ -422,14 +455,27 @@
       return { error: data.errors.map((e) => e.message).join(', ') };
     }
 
-    const user = data?.data?.user?.result;
-    const instructions =
-      user?.timeline?.timeline?.instructions ||
-      user?.timeline_v2?.timeline?.instructions ||
-      user?.timeline?.instructions ||
-      [];
+    return { instructions: findInstructions(data) };
+  }
 
-    return { instructions };
+  /**
+   * 응답에서 타임라인 instructions 를 찾는다.
+   * - 예전: data.user.result.timeline(_v2).timeline.instructions
+   * - relay: data.user_result_by_screen_name.result.profile_user_*_timeline.timeline.instructions
+   */
+  function findInstructions(data) {
+    const roots = data && data.data && typeof data.data === 'object' ? Object.values(data.data) : [];
+    for (const root of roots) {
+      const user = root && root.result;
+      if (!user || typeof user !== 'object') continue;
+      for (const key of Object.keys(user)) {
+        if (!/timeline/i.test(key)) continue;
+        const t = user[key];
+        const ins = t && ((t.timeline && t.timeline.instructions) || t.instructions);
+        if (Array.isArray(ins)) return ins;
+      }
+    }
+    return [];
   }
 
   // --------------------------------------------------------- 트윗 파싱
@@ -441,8 +487,12 @@
     return result;
   }
 
+  // 예전 응답은 type/entryType/entryId/cursorType/itemType(camelCase),
+  // 2026-12 relay 응답은 __typename/entry_id/cursor_type(snake_case) 를 쓴다. 둘 다 받는다.
   function tweetFromItemContent(itemContent) {
-    if (!itemContent || itemContent.itemType !== 'TimelineTweet') return null;
+    if (!itemContent) return null;
+    const kind = itemContent.itemType || itemContent.__typename;
+    if (kind !== 'TimelineTweet') return null;
     return unwrap(itemContent.tweet_results?.result);
   }
 
@@ -451,11 +501,22 @@
     let pinnedId = null;
 
     for (const ins of instructions) {
-      if (ins.type === 'TimelineAddEntries' && Array.isArray(ins.entries)) {
+      const insType = ins.type || ins.__typename;
+      if (insType === 'TimelineAddEntries' && Array.isArray(ins.entries)) {
         entries = entries.concat(ins.entries);
-      } else if (ins.type === 'TimelinePinEntry' && ins.entry) {
+      } else if (insType === 'TimelinePinEntry' && ins.entry) {
         const t = tweetFromItemContent(ins.entry.content?.itemContent);
-        if (t) pinnedId = t.rest_id || t.legacy?.id_str || null;
+        if (t) {
+          pinnedId = tweetId(t);
+          // 예전 응답은 고정 트윗이 본 목록에도 다시 나왔지만, 지금은 여기에만 온다.
+          entries.push(ins.entry);
+        }
+      } else if (insType === 'TimelineAddToModule' && Array.isArray(ins.module_items || ins.moduleItems)) {
+        // 미디어 그리드: 2쪽부터는 기존 모듈(profile-*-grid-0)에 항목을 덧붙이는 식으로 온다.
+        entries.push({
+          entry_id: ins.module_entry_id || ins.moduleEntryId || 'module',
+          content: { __typename: 'TimelineTimelineModule', items: ins.module_items || ins.moduleItems }
+        });
       }
     }
 
@@ -463,24 +524,26 @@
     let cursor = null;
 
     for (const entry of entries) {
-      const entryId = entry.entryId || '';
+      const entryId = entry.entryId || entry.entry_id || '';
       const content = entry.content || {};
+      const contentType = content.entryType || content.__typename || '';
 
-      if (content.entryType === 'TimelineTimelineCursor' || entryId.startsWith('cursor-')) {
-        if (content.cursorType === 'Bottom' || entryId.startsWith('cursor-bottom')) {
+      if (contentType === 'TimelineTimelineCursor' || entryId.startsWith('cursor-')) {
+        const cursorType = content.cursorType || content.cursor_type;
+        if (cursorType === 'Bottom' || entryId.startsWith('cursor-bottom')) {
           cursor = content.value;
         }
         continue;
       }
 
-      if (content.entryType === 'TimelineTimelineItem') {
+      if (contentType === 'TimelineTimelineItem') {
         const t = tweetFromItemContent(content.itemContent);
         if (t) tweets.push({ tweet: t, entryId });
         continue;
       }
 
-      if (content.entryType === 'TimelineTimelineModule' && Array.isArray(content.items)) {
-        // profile-conversation-* : 대화(타래) 묶음
+      if (contentType === 'TimelineTimelineModule' && Array.isArray(content.items)) {
+        // profile-conversation-* : 대화(타래) 묶음 / profile-*-grid-* : 미디어 그리드
         for (const it of content.items) {
           const t = tweetFromItemContent(it.item?.itemContent);
           if (t) tweets.push({ tweet: t, entryId });
@@ -491,16 +554,77 @@
     return { tweets, cursor, pinnedId };
   }
 
+  // ---- 트윗 필드 접근 (예전 legacy.* 와 2026-12 relay 필드를 함께 지원)
+
+  function tweetId(t) {
+    return (t && (t.rest_id || t.legacy?.id_str)) || null;
+  }
+
+  function ownerIdOf(t) {
+    return t.legacy?.user_id_str || t.core?.user_results?.result?.rest_id || null;
+  }
+
+  /** 리트윗이면 원본 트윗 결과(unwrap 전) */
+  function retweetedResult(t) {
+    const l = t.legacy || {};
+    return l.retweeted_status_result || l.retweeted_status_results || t.retweeted_status_result || null;
+  }
+
+  function replyToStatusId(t) {
+    return t.legacy?.in_reply_to_status_id_str || t.reply_to_results?.rest_id || null;
+  }
+
+  /**
+   * 답글인가. relay 미디어 탭 응답은 reply_to_* 필드를 아예 안 싣는다.
+   * 대화(conversation) id 가 자기 id 와 다르면 누군가의 글에 이어 단 답글이다.
+   */
+  function isReplyTweet(t) {
+    if (replyToStatusId(t)) return true;
+    const conv = t.legacy?.conversation_id_str;
+    const id = tweetId(t);
+    return Boolean(conv && id && conv !== id);
+  }
+
+  function replyToUserId(t) {
+    return t.legacy?.in_reply_to_user_id_str || t.reply_to_user_results?.rest_id || null;
+  }
+
+  function mentionList(t) {
+    return t.legacy?.entities?.user_mentions || t.mention_entities || [];
+  }
+
+  function countOf(t, field) {
+    const v = t.legacy?.[field] ?? t.counts?.[field];
+    return Number(v) || 0;
+  }
+
+  function isFavorited(t) {
+    return t.legacy?.favorited === true || t.perspective?.favorited === true;
+  }
+
+  function createdAtMs(t) {
+    if (t.legacy?.created_at) {
+      const ms = new Date(t.legacy.created_at).getTime();
+      if (Number.isFinite(ms)) return ms;
+    }
+    const ms = Number(t.details?.created_at_ms);
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+
   function fullText(tweet) {
     const parts = [];
-    if (tweet.legacy?.full_text) parts.push(tweet.legacy.full_text);
+    const main = tweet.legacy?.full_text || tweet.details?.full_text;
+    if (main) parts.push(main);
     const note = tweet.note_tweet?.note_tweet_results?.result?.text;
     if (note) parts.push(note);
     return parts.join('\n');
   }
 
   function mediaList(tweet) {
-    return tweet.legacy?.extended_entities?.media || tweet.legacy?.entities?.media || [];
+    const l = tweet.legacy || {};
+    if (Array.isArray(l.extended_entities?.media) && l.extended_entities.media.length) return l.extended_entities.media;
+    if (Array.isArray(tweet.media_entities2) && tweet.media_entities2.length) return tweet.media_entities2;
+    return l.entities?.media || [];
   }
 
   function preview(tweet) {
@@ -530,20 +654,22 @@
 
   function classify(node, cfg, ctx, pass) {
     const tweet = node.tweet;
-    const legacy = tweet.legacy || {};
-    const id = tweet.rest_id || legacy.id_str;
+    const id = tweetId(tweet);
     if (!id) return { action: 'skip', reason: 'id 없음', id: null, kind: '?', silent: true };
 
     // 대화 묶음에는 남의 트윗이 섞인다.
-    const ownerId = legacy.user_id_str || tweet.core?.user_results?.result?.rest_id;
+    const ownerId = ownerIdOf(tweet);
     if (ownerId !== ctx.userId) {
       return { action: 'skip', reason: '내 트윗 아님', id, kind: 'other', silent: true };
     }
 
-    const isRetweet = Boolean(legacy.retweeted_status_result);
+    const rtResult = retweetedResult(tweet);
+    const isRetweet = Boolean(rtResult);
     // kind(게시물/답글 체크박스 대상 구분)는 진짜 답글 필드만 본다. "@아이디"로
     // 시작하는 글도 X 의 게시물(전체) 탭에서 수집되는 평범한 게시물이라 여기 넣는다.
-    const isReply = Boolean(legacy.in_reply_to_status_id_str);
+    const isReply = isReplyTweet(tweet);
+    // 답글인데 누구에게 단 건지 응답에 없으면(미디어 탭) 내 타래인지 알 수 없다.
+    const replyTargetUnknown = isReply && !replyToUserId(tweet);
     const kind = isRetweet ? 'retweet' : isReply ? 'reply' : 'tweet';
 
     // "멘션만 삭제"/"타래 유지" 판정용. kind 와는 별개다.
@@ -554,7 +680,7 @@
     const leadingMentionHandle = leadingMentionMatch ? leadingMentionMatch[1] : null;
     const mentionLike = isReply || Boolean(leadingMentionHandle);
     const repliesToSelf =
-      (isReply && legacy.in_reply_to_user_id_str === ctx.userId) ||
+      (isReply && replyToUserId(tweet) === ctx.userId) ||
       (leadingMentionHandle &&
         ctx.myScreenName &&
         leadingMentionHandle.toLowerCase() === ctx.myScreenName.toLowerCase());
@@ -574,8 +700,9 @@
     }
 
     // ---- 2. 지정 트윗 제외
-    const inner = isRetweet ? unwrap(legacy.retweeted_status_result.result) : null;
-    const innerId = inner ? inner.rest_id || inner.legacy?.id_str : null;
+    const inner = isRetweet ? unwrap(rtResult.result) : null;
+    // 원본이 지워졌거나 비공개여도 RT 취소는 원본 id 로 해야 한다.
+    const innerId = inner ? tweetId(inner) : rtResult?.rest_id || null;
     if (cfg.excludeIds.includes(id) || (innerId && cfg.excludeIds.includes(innerId))) {
       return { action: 'skip', reason: '지정 트윗 제외', id, kind, tweet };
     }
@@ -587,7 +714,6 @@
 
     // 지표·본문 판정 기준 (리트윗은 원본 기준)
     const subject = inner || tweet;
-    const subjectLegacy = subject.legacy || {};
 
     // ---- 4. 미디어 탭 세부 종류 (영상/사진)
     // X 의 /media 탭(필터 없음)은 영상뿐 아니라 사진도 같이 섞여 나온다. 탭(패스) 선택만으로는
@@ -609,10 +735,14 @@
       if (cfg.keepThreads && mentionLike && repliesToSelf) {
         return { action: 'skip', reason: '내 타래 유지', id, kind, tweet };
       }
+      // 확인 못 하면 지우지 않는다 (타래 유지를 켠 사람에게 더 안전한 쪽).
+      if (cfg.keepThreads && replyTargetUnknown && !leadingMentionHandle) {
+        return { action: 'skip', reason: '타래 여부 확인 불가(답글 탭에서 처리)', id, kind, tweet };
+      }
       // 멘션만 삭제는 "멘션류"(진짜 답글 + @아이디로 시작하는 글)에만 적용한다.
       // 문장 중간에 멘션이 섞인 일반 게시글은 이 옵션과 무관하게 게시물 체크로만 처리한다.
       if (cfg.mentionsOnly && mentionLike) {
-        const mentions = legacy.entities?.user_mentions || [];
+        const mentions = mentionList(tweet);
         const hasOtherEntity = mentions.some((m) => m.id_str && m.id_str !== ctx.userId);
         const hasOtherInText = hasOtherEntity || textMentionsOther(fullText(subject), ctx.myScreenName);
         if (!hasOtherInText) {
@@ -625,14 +755,16 @@
     if (cfg.keepMedia && mediaList(subject).length > 0) {
       return { action: 'skip', reason: '미디어 첨부 제외', id, kind, tweet };
     }
-    if (cfg.keepFavorited && subjectLegacy.favorited === true) {
+    if (cfg.keepFavorited && isFavorited(subject)) {
       return { action: 'skip', reason: '내가 좋아요함', id, kind, tweet };
     }
-    if (cfg.minLikes !== null && (subjectLegacy.favorite_count || 0) >= cfg.minLikes) {
-      return { action: 'skip', reason: `좋아요 ${subjectLegacy.favorite_count}`, id, kind, tweet };
+    const likes = countOf(subject, 'favorite_count');
+    if (cfg.minLikes !== null && likes >= cfg.minLikes) {
+      return { action: 'skip', reason: `좋아요 ${likes}`, id, kind, tweet };
     }
-    if (cfg.minRetweets !== null && (subjectLegacy.retweet_count || 0) >= cfg.minRetweets) {
-      return { action: 'skip', reason: `RT ${subjectLegacy.retweet_count}`, id, kind, tweet };
+    const rts = countOf(subject, 'retweet_count');
+    if (cfg.minRetweets !== null && rts >= cfg.minRetweets) {
+      return { action: 'skip', reason: `RT ${rts}`, id, kind, tweet };
     }
     if (cfg.excludeKeywords.length > 0) {
       const text = fullText(subject).toLowerCase();
@@ -642,7 +774,7 @@
 
     // ---- 7. 기간
     if (cfg.afterDate || cfg.beforeDate) {
-      const created = legacy.created_at ? new Date(legacy.created_at).getTime() : null;
+      const created = createdAtMs(tweet);
       if (created !== null) {
         if (cfg.afterDate && created < cfg.afterDate) {
           return { action: 'skip', reason: '기간 이전', id, kind, tweet };
@@ -677,16 +809,84 @@
     });
   }
 
+  /**
+   * 2026-12 relay 웹앱 방식: POST https://api.x.com/graphql/{id}/{name}
+   * body = { queryId, variables }. 웹앱 네트워크 레이어가 보내는 모양 그대로.
+   */
+  async function callRelayMutation(ctx, operation, variables) {
+    const queryId = ctx.session.queryIds[operation];
+    if (!queryId) return null;
+    const url = `https://api.x.com/graphql/${queryId}/${operation}`;
+    return fetch(url, {
+      method: 'POST',
+      headers: buildHeaders(ctx.session, operation),
+      referrer: ctx.referrer,
+      referrerPolicy: 'strict-origin-when-cross-origin',
+      mode: 'cors',
+      credentials: 'include',
+      body: JSON.stringify({ queryId, variables })
+    });
+  }
+
+  /** 응답을 공통 결과 형태로 바꾼다. */
+  async function interpretMutation(res, operation) {
+    if (res.status === 429) return { rateLimited: true };
+    const body = await res.text().catch(() => '');
+    let data = null;
+    try {
+      data = JSON.parse(body);
+    } catch (e) {
+      data = null;
+    }
+    if (!res.ok || !data) {
+      // queryId 가 낡으면 422 GRAPHQL_VALIDATION_FAILED 가 온다. 번들에서 다시 찾는다.
+      if (res.status === 422 || res.status === 404 || /GRAPHQL_VALIDATION_FAILED|persisted/i.test(body)) {
+        return { staleQueryId: true, operation, error: `HTTP ${res.status} ${body.slice(0, 120)}` };
+      }
+      return { error: `HTTP ${res.status} ${body.slice(0, 160)}` };
+    }
+    if (data.errors && data.errors.length) {
+      const msg = data.errors.map((e) => e.message).join(', ');
+      if (/not found|No status found|already|does not exist/i.test(msg)) {
+        return { ok: true, alreadyGone: true };
+      }
+      if (!data.data && /validation|unknown|persisted|variable/i.test(msg)) {
+        return { staleQueryId: true, operation, error: msg };
+      }
+      return { error: msg };
+    }
+    return { ok: true };
+  }
+
   async function removeOne(ctx, decision) {
-    // 현재 X 웹앱과 정확히 같은 형태로 보낸다.
+    const unretweet = decision.action === 'unretweet';
+    const targetId = unretweet ? decision.sourceId : decision.id;
+
+    // 1) 지금 X 웹앱이 쓰는 relay 뮤테이션. 변수 이름은 tweetId 하나다.
+    const relayOp = unretweet ? 'retweetButtonUnretweetMutation' : 'deleteTweetMutation';
+    let relayResult = null;
+    const relayRes = await callRelayMutation(ctx, relayOp, { tweetId: targetId }).catch(() => null);
+    if (relayRes) {
+      relayResult = await interpretMutation(relayRes, relayOp);
+      if (!relayResult.staleQueryId && !relayResult.error) return relayResult;
+    }
+
+    // 2) 예전 방식 (x.com/i/api/graphql). relay 가 안 될 때만.
     //  - RT 취소는 UnretweetTweet 이 아니라 DeleteRetweet
     //  - 예전에 쓰던 dark_request 변수는 스키마에서 사라졌다. 넣으면 422 가 난다.
-    const operation = decision.action === 'unretweet' ? 'DeleteRetweet' : 'DeleteTweet';
-    const variables =
-      decision.action === 'unretweet'
-        ? { source_tweet_id: decision.sourceId }
-        : { tweet_id: decision.id };
+    const operation = unretweet ? 'DeleteRetweet' : 'DeleteTweet';
+    const variables = unretweet ? { source_tweet_id: targetId } : { tweet_id: targetId };
 
+    const legacyResult = await legacyRemove(ctx, operation, variables);
+    // 둘 다 실패하면 relay 쪽 오류를 우선 보여준다 (지금 X 가 쓰는 길이라 더 의미 있다).
+    if ((legacyResult.error || legacyResult.staleQueryId) && relayResult) {
+      if (relayResult.staleQueryId) return { ...relayResult, operation: relayOp };
+      return relayResult;
+    }
+    return legacyResult;
+  }
+
+  async function legacyRemove(ctx, operation, variables) {
     const res = await callGraphql(ctx, operation, variables);
     if (res.status === 429) return { rateLimited: true };
     if (!res.ok) {
@@ -824,7 +1024,7 @@
     }
     if (cfg.targets.mediaVideo) {
       if (have.media) passes.push('media');
-      else missing.push('미디어-영상 탭(/media)');
+      else missing.push('미디어-영상 탭(/media?filter=video)');
     }
     if (cfg.targets.mediaPhoto) {
       if (have.mediaPhoto) passes.push('mediaPhoto');
@@ -862,7 +1062,7 @@
       if (pinnedId) ctx.pinnedIds.add(pinnedId);
 
       const fresh = tweets.filter((n) => {
-        const id = n.tweet.rest_id || n.tweet.legacy?.id_str;
+        const id = tweetId(n.tweet);
         if (!id || seen.has(id)) return false;
         seen.add(id);
         return true;
@@ -1052,8 +1252,10 @@
       if (scan && scan.queryIds) {
         ctx.session.queryIds = { ...ctx.session.queryIds, ...scan.queryIds };
         log(
-          `queryId 확인 — DeleteTweet: ${ctx.session.queryIds.DeleteTweet || '?'}, ` +
-            `DeleteRetweet: ${ctx.session.queryIds.DeleteRetweet || '?'}`,
+          `queryId 확인 — 삭제: ${ctx.session.queryIds.deleteTweetMutation || '?'}` +
+            ` (예전 ${ctx.session.queryIds.DeleteTweet || '?'}), ` +
+            `RT 취소: ${ctx.session.queryIds.retweetButtonUnretweetMutation || '?'}` +
+            ` (예전 ${ctx.session.queryIds.DeleteRetweet || '?'})`,
           'info'
         );
       } else {

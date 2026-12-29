@@ -469,8 +469,9 @@ function goTo(suffix) {
 el.openAll.addEventListener('click', () => goTo(''));
 el.openReplies.addEventListener('click', () => goTo('/with_replies'));
 el.openReposts.addEventListener('click', () => goTo('/reposts'));
-el.openMediaVideo.addEventListener('click', () => goTo('/media'));
-el.openMediaPhoto.addEventListener('click', () => goTo('/media?filter=photo'));
+// 지금 X: /media = 사진(기본), /media?filter=video = 동영상
+el.openMediaVideo.addEventListener('click', () => goTo('/media?filter=video'));
+el.openMediaPhoto.addEventListener('click', () => goTo('/media'));
 
 for (const id of [...FIELDS.checkbox, ...FIELDS.value]) {
   $(id).addEventListener('change', saveConfig);

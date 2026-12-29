@@ -10,10 +10,24 @@ const STORE_KEY = 'redcleaner.captured';
 // 우선순위: 실제 요청 관찰(observed) > JS 번들 추출(bundle) > 아래 값(fallback)
 const FALLBACK_QUERY_IDS = {
   DeleteTweet: 'nxpZCY2K-I6QoFHAHeojFQ',
-  DeleteRetweet: 'ZyZigVsNiFO6v1dEks1eWg'
+  DeleteRetweet: 'ZyZigVsNiFO6v1dEks1eWg',
+  // 2026-12 relay 웹앱이 쓰는 삭제/RT 취소 (api.x.com/graphql/{id}/{name})
+  deleteTweetMutation: '6DqoQrCrai4VWFRVzm9pDg',
+  retweetButtonUnretweetMutation: 'TSIYEnua4u_yleM5nrWzFw'
 };
 
-const TIMELINE_OP_RE = /^User(Tweets|TweetsAndReplies|ArticlesTweets)$/;
+const TIMELINE_OP_RE =
+  /^User(Tweets|TweetsAndReplies|ArticlesTweets|Media|OriginalsTimeline|RepliesTimeline|RepostsTimeline|PhotoTimeline|VideoTimeline)$/;
+
+// 오퍼레이션 이름만으로 탭이 확실한 경우. 경로보다 우선한다.
+// (relay 웹앱은 탭을 옮겨도 URL 이 늦게 바뀌는 경우가 있어 경로만 믿으면 엇갈린다.)
+const KIND_BY_OP = {
+  UserOriginalsTimeline: 'tweets',
+  UserRepliesTimeline: 'replies',
+  UserRepostsTimeline: 'reposts',
+  UserVideoTimeline: 'media',
+  UserPhotoTimeline: 'mediaPhoto'
+};
 
 /**
  * 캡처 경로로 어느 탭인지 구분한다. 경로를 모르면 오퍼레이션 이름으로 추정.
@@ -21,6 +35,7 @@ const TIMELINE_OP_RE = /^User(Tweets|TweetsAndReplies|ArticlesTweets)$/;
  * ?filter=photo 유무로 영상 전용 목록과 사진 전용 목록이 나뉘므로 쿼리까지 봐야 한다.
  */
 function kindOf(path, operation) {
+  if (operation && KIND_BY_OP[operation]) return KIND_BY_OP[operation];
   if (path) {
     const qIdx = path.indexOf('?');
     const pathname = qIdx === -1 ? path : path.slice(0, qIdx);
@@ -29,7 +44,11 @@ function kindOf(path, operation) {
     if (/\/with_replies\/?$/.test(pathname)) return 'replies';
     if (/\/reposts\/?$/.test(pathname)) return 'reposts';
     if (/\/media\/?$/.test(pathname)) {
-      return /(?:^|&)filter=photo(?:&|$)/.test(search) ? 'mediaPhoto' : 'media';
+      // 지금 X: /media = 사진(기본), /media?filter=video = 동영상.
+      // 예전 X: /media = 영상 위주, ?filter=photo = 사진. 둘 다 받아준다.
+      if (/(?:^|&)filter=video(?:&|$)/.test(search)) return 'media';
+      if (/(?:^|&)filter=photo(?:&|$)/.test(search)) return 'mediaPhoto';
+      return operation === 'UserMedia' ? 'media' : 'mediaPhoto';
     }
     if (/\/(highlights|likes)\/?$/.test(pathname)) return null; // 쓰지 않는 탭
     return 'tweets'; // 프로필 루트 또는 /all
@@ -243,12 +262,15 @@ async function scanBundles(urls) {
 
       const patterns = [
         /queryId\s*:\s*"([A-Za-z0-9_-]{15,})"\s*,\s*operationName\s*:\s*"(\w+)"/g,
-        /operationName\s*:\s*"(\w+)"\s*,\s*queryId\s*:\s*"([A-Za-z0-9_-]{15,})"/g
+        /operationName\s*:\s*"(\w+)"\s*,\s*queryId\s*:\s*"([A-Za-z0-9_-]{15,})"/g,
+        // relay 번들: params:{id:`...`,metadata:{},name:`deleteTweetMutation`,...}
+        /params\s*:\s*\{\s*id\s*:\s*[`"']([A-Za-z0-9_-]{15,})[`"']\s*,\s*metadata\s*:\s*\{[^}]*\}\s*,\s*name\s*:\s*[`"'](\w+)[`"']/g
       ];
 
       let m;
       while ((m = patterns[0].exec(text)) !== null) found[m[2]] = m[1];
       while ((m = patterns[1].exec(text)) !== null) found[m[1]] = m[2];
+      while ((m = patterns[2].exec(text)) !== null) found[m[2]] = m[1];
     } catch (e) {
       /* 개별 스크립트 실패는 무시 */
     }
