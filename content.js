@@ -1199,6 +1199,7 @@
   async function runPass(op, cfg, ctx, seen) {
     let cursor = null;
     let emptyPages = 0;
+    let pageErrors = 0;
     state.pass = ctx.label(op);
     log(`[${ctx.label(op)}] 순회 시작`, 'start');
 
@@ -1211,7 +1212,22 @@
         await handleRateLimit(cfg);
         continue;
       }
-      if (page.error) throw new Error(`${ctx.label(op)} 조회 실패: ${page.error}`);
+      if (page.error) {
+        pageErrors += 1;
+        if (pageErrors < 3) {
+          log(`${ctx.label(op)} 조회 실패 (${pageErrors}/3), 잠시 후 재시도: ${page.error}`, 'error');
+          await interruptibleSleep(5000 * pageErrors);
+          continue;
+        }
+        if (!cfg.dryRun && (ctx.reloadsWithoutProgress || 0) < 3) {
+          log(`${ctx.label(op)} 조회가 계속 실패합니다. 페이지를 새로고침한 뒤 이어서 진행합니다.`, 'error');
+          state.needReload = true;
+          state.stopRequested = true;
+          return;
+        }
+        throw new Error(`${ctx.label(op)} 조회 실패: ${page.error}`);
+      }
+      pageErrors = 0;
 
       const { tweets, cursor: nextCursor, pinnedId } = parseInstructions(page.instructions);
       if (pinnedId) ctx.pinnedIds.add(pinnedId);
@@ -1327,6 +1343,8 @@
         : `${location.origin}/home`,
       pinnedIds: new Set(),
       prevSeen: new Set((resume && resume.seen) || []),
+      reloadsWithoutProgress: (resume && resume.reloadsWithoutProgress) || 0,
+      deletedAtStart: (resume && resume.stats && resume.stats.deleted) || 0,
       label: (kind) => timelineLabel(kind, session.timelines[kind])
     };
 
@@ -1399,14 +1417,17 @@
     let passIndex = resume ? Math.min(resume.passIndex || 0, passes.length) : 0;
 
     try {
-      for (; passIndex < passes.length; passIndex++) {
-        if (state.stopRequested) break;
+      while (passIndex < passes.length && !state.stopRequested) {
         await runPass(passes[passIndex], cfg, ctx, seen);
+        // 중간에 멈췄으면 이 타임라인을 다음에 처음부터 다시 훑는다 (건너뛰지 않음).
+        if (state.stopRequested) break;
+        passIndex += 1;
       }
 
       state.pass = null;
       if (state.needReload && !state.userStopped) {
-        saveResume(rawConfig, passIndex, seen, ctx.prevSeen);
+        const stuck = state.deleted === ctx.deletedAtStart ? ctx.reloadsWithoutProgress + 1 : 0;
+        saveResume(rawConfig, passIndex, seen, ctx.prevSeen, stuck);
         setPhase('cooldown', '새로고침 후 이어서 진행');
         setTimeout(() => location.reload(), 800);
         return;
@@ -1437,7 +1458,7 @@
 
   const RESUME_KEY = 'redCleaner.resume';
 
-  function saveResume(rawConfig, passIndex, seen, prevSeen) {
+  function saveResume(rawConfig, passIndex, seen, prevSeen, reloadsWithoutProgress = 0) {
     try {
       sessionStorage.setItem(
         RESUME_KEY,
@@ -1445,6 +1466,7 @@
           savedAt: Date.now(),
           rawConfig,
           passIndex,
+          reloadsWithoutProgress,
           seen: [...new Set([...prevSeen, ...seen])],
           stats: {
             scanned: state.scanned,
@@ -1476,15 +1498,44 @@
     }
   }
 
+  async function waitUntilReady(timeoutMs) {
+    const until = Date.now() + timeoutMs;
+    while (document.readyState !== 'complete' && Date.now() < until) await sleep(300);
+    while (Date.now() < until) {
+      if (state.stopRequested) return false;
+      const session = await buildSession();
+      const ready = readiness(session);
+      const tid = await freshTid(location.origin + '/i/api/graphql/x/UserTweets', 'GET');
+      if (tid && ready.loggedIn && ready.csrf && ready.authorization && ready.timelines.length) {
+        await sleep(1500);
+        return true;
+      }
+      await sleep(2000);
+    }
+    return false;
+  }
+
   const pendingResume = window === window.top ? takeResume() : null;
   if (pendingResume) {
     state.starting = true;
-    // 페이지와 inject.js 가 준비되고 X 가 세션을 다시 보낼 시간을 준다.
-    setTimeout(() => {
+    (async () => {
+      // X 페이지가 다 뜨고, transaction-id 생성기와 세션이 준비될 때까지 기다린다.
+      // (고정 시간만 기다리면 생성기가 아직 안 떠서 요청이 거절될 수 있다)
+      const ok = await waitUntilReady(90 * 1000);
       // 이어하기 대기 중에 사용자가 중지를 눌렀으면 시작하지 않는다.
       if (state.running || state.stopRequested) {
         state.starting = false;
         state.stopRequested = false;
+        return;
+      }
+      if (!ok && (pendingResume.retries || 0) < 3) {
+        // 아직 준비가 안 됐다. 한 번 더 새로고침해 본다.
+        pendingResume.retries = (pendingResume.retries || 0) + 1;
+        pendingResume.savedAt = Date.now();
+        try {
+          sessionStorage.setItem(RESUME_KEY, JSON.stringify(pendingResume));
+        } catch (e) {}
+        location.reload();
         return;
       }
       run(pendingResume.rawConfig, pendingResume)
@@ -1497,7 +1548,7 @@
         .finally(() => {
           state.starting = false;
         });
-    }, 4000);
+    })();
   }
 
   // --------------------------------------------------------- 메시지 API
