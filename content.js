@@ -13,11 +13,12 @@
   // 여기서 잡은 캡처는 전부 background 로 넘기고, 필요할 때 병합된 결과를 받아 쓴다.
   function timelineLabel(kind, entry) {
     const path = (entry && entry.path) || '';
+    if (kind === 'all') return path ? `전체(${path})` : '전체';
     if (kind === 'replies') return path ? `답글(${path})` : '답글';
     if (kind === 'reposts') return path ? `재게시(${path})` : '재게시';
     if (kind === 'media') return path ? `미디어-영상(${path})` : '미디어-영상';
     if (kind === 'mediaPhoto') return path ? `미디어-사진(${path})` : '미디어-사진';
-    return path ? `게시물(${path})` : '게시물';
+    return path ? `트윗(${path})` : '트윗';
   }
 
   // ---------------------------------------------------- MAIN world 캡처
@@ -357,6 +358,7 @@
       csrf: Boolean(session.csrf),
       loggedIn: Boolean(getMyUserId()),
       screenName: getMyScreenName(),
+      hasAllTab: kinds.includes('all'),
       hasTweetsTab: kinds.includes('tweets'),
       hasRepliesTab: kinds.includes('replies'),
       hasRepostsTab: kinds.includes('reposts'),
@@ -697,6 +699,10 @@
       if (kind === 'tweet' && !cfg.targets.tweets) {
         return { action: 'skip', reason: '대상 아님(퍼블트)', id, kind, silent: true };
       }
+      // 퍼블트는 트윗 탭(/아이디)에 나온 것만 지운다. 전체 탭에 섞여 나온 원글은 건드리지 않는다.
+      if (kind === 'tweet' && pass === 'all') {
+        return { action: 'skip', reason: '퍼블트는 트윗 탭에서만 처리', id, kind, silent: true };
+      }
     }
 
     // ---- 2. 지정 트윗 제외
@@ -1010,9 +1016,16 @@
     const passes = [];
     const missing = [];
 
+    // 퍼블트(트윗)는 트윗 탭(/아이디)에서만 지운다. 이미 본 트윗은 seen 으로 걸러지므로
+    // 트윗 탭을 먼저 돌아야 전체 탭에서 건너뛴 원글이 트윗 탭에서 빠지지 않는다.
     if (cfg.targets.tweets) {
       if (have.tweets) passes.push('tweets');
-      else missing.push('게시물 탭');
+      else missing.push('트윗 탭');
+    }
+    // 전체 탭(/all)은 답글용이다. 답글 탭이 놓치는 답글까지 다 들어 있다.
+    if (cfg.targets.replies) {
+      if (have.all) passes.push('all');
+      else missing.push('전체 탭(/all)');
     }
     if (cfg.targets.replies) {
       if (have.replies) passes.push('replies');
@@ -1194,7 +1207,7 @@
     }
     if (ready.timelines.length === 0) {
       throw new Error(
-        '타임라인 요청을 아직 못 잡았습니다. 프로필 → 게시물 탭, 답글 탭, 재게시 탭(필요하면 미디어-영상/미디어-사진 탭도)을 각각 한 번씩 열어주세요.'
+        '타임라인 요청을 아직 못 잡았습니다. 프로필 → 트윗 탭, 답글 탭, 재게시 탭(필요하면 미디어-영상/미디어-사진 탭도)을 각각 한 번씩 열어주세요.'
       );
     }
 

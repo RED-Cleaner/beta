@@ -22,6 +22,8 @@ const TIMELINE_OP_RE =
 // 오퍼레이션 이름만으로 탭이 확실한 경우. 경로보다 우선한다.
 // (relay 웹앱은 탭을 옮겨도 URL 이 늦게 바뀌는 경우가 있어 경로만 믿으면 엇갈린다.)
 const KIND_BY_OP = {
+  // 전체 탭(/all). 게시물·답글이 다 들어 있는 가장 완전한 목록이다.
+  UserTweets: 'all',
   UserOriginalsTimeline: 'tweets',
   UserRepliesTimeline: 'replies',
   UserRepostsTimeline: 'reposts',
@@ -51,7 +53,8 @@ function kindOf(path, operation) {
       return operation === 'UserMedia' ? 'media' : 'mediaPhoto';
     }
     if (/\/(highlights|likes)\/?$/.test(pathname)) return null; // 쓰지 않는 탭
-    return 'tweets'; // 프로필 루트 또는 /all
+    if (/\/all\/?$/.test(pathname)) return 'all';
+    return 'tweets'; // 프로필 루트
   }
   if (operation === 'UserTweetsAndReplies') return 'replies';
   if (operation === 'UserTweets') return 'tweets';
@@ -95,6 +98,7 @@ async function load() {
       for (const bucket of Object.values(captured.timelinesByUser)) {
         for (const key of Object.keys(bucket)) {
           if (
+            key !== 'all' &&
             key !== 'tweets' &&
             key !== 'replies' &&
             key !== 'reposts' &&

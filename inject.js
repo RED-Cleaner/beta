@@ -134,7 +134,7 @@
       if (!it || typeof it.key !== 'string') continue;
       if (it.name) streamNames[it.requestId] = it.name;
       const name = it.name || streamNames[it.requestId];
-      if (!name || !/Timeline$/.test(name)) continue;
+      if (!name || !/Timeline$|^User\w*Tweets$/.test(name)) continue;
 
       const brace = it.key.indexOf('{');
       if (brace <= 0) continue;

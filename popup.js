@@ -59,6 +59,7 @@ const el = {
   stop: $('stop'),
   tabsRow: $('tabs-row'),
   openAll: $('open-all'),
+  openTweets: $('open-tweets'),
   openReplies: $('open-replies'),
   openReposts: $('open-reposts'),
   openMediaVideo: $('open-media-video'),
@@ -332,12 +333,14 @@ async function detectTab() {
   if (ready && ready.screenName) {
     myScreenName = ready.screenName;
     el.tabsRow.classList.remove('hidden');
-    el.openAll.classList.toggle('done', Boolean(ready.hasTweetsTab));
+    el.openAll.classList.toggle('done', Boolean(ready.hasAllTab));
+    el.openTweets.classList.toggle('done', Boolean(ready.hasTweetsTab));
     el.openReplies.classList.toggle('done', Boolean(ready.hasRepliesTab));
     el.openReposts.classList.toggle('done', Boolean(ready.hasRepostsTab));
     el.openMediaVideo.classList.toggle('done', Boolean(ready.hasMediaVideoTab));
     el.openMediaPhoto.classList.toggle('done', Boolean(ready.hasMediaPhotoTab));
-    el.openAll.textContent = ready.hasTweetsTab ? '게시물 탭 ✓' : '게시물 탭 열기';
+    el.openAll.textContent = ready.hasAllTab ? '전체 탭 ✓' : '전체 탭 열기';
+    el.openTweets.textContent = ready.hasTweetsTab ? '트윗 탭 ✓' : '트윗 탭 열기';
     el.openReplies.textContent = ready.hasRepliesTab ? '답글 탭 ✓' : '답글 탭 열기';
     el.openReposts.textContent = ready.hasRepostsTab ? '재게시 탭 ✓' : '재게시 탭 열기';
     el.openMediaVideo.textContent = ready.hasMediaVideoTab ? '미디어-영상 탭 ✓' : '미디어-영상 탭 열기';
@@ -360,10 +363,11 @@ async function detectTab() {
     contentReady = false;
     el.ready.textContent = '타임라인 대기';
     el.ready.className = 'badge badge-wait';
-    showNotice('프로필 → 게시물 탭, 답글 탭, 재게시 탭을 각각 한 번씩 열어주세요.');
+    showNotice('프로필 → 전체 탭, 트윗 탭, 답글 탭, 재게시 탭을 각각 한 번씩 열어주세요.');
   } else {
     contentReady = true;
     const all =
+      ready.hasAllTab &&
       ready.hasTweetsTab &&
       ready.hasRepliesTab &&
       ready.hasRepostsTab &&
@@ -375,7 +379,8 @@ async function detectTab() {
       showNotice('');
     } else {
       const missing = [];
-      if (!ready.hasTweetsTab) missing.push('게시물 탭');
+      if (!ready.hasAllTab) missing.push('전체 탭');
+      if (!ready.hasTweetsTab) missing.push('트윗 탭');
       if (!ready.hasRepliesTab) missing.push('답글 탭');
       if (!ready.hasRepostsTab) missing.push('재게시 탭');
       if (!ready.hasMediaVideoTab) missing.push('미디어-영상 탭');
@@ -466,7 +471,8 @@ function goTo(suffix) {
   window.close();
 }
 
-el.openAll.addEventListener('click', () => goTo(''));
+el.openAll.addEventListener('click', () => goTo('/all'));
+el.openTweets.addEventListener('click', () => goTo(''));
 el.openReplies.addEventListener('click', () => goTo('/with_replies'));
 el.openReposts.addEventListener('click', () => goTo('/reposts'));
 // 지금 X: /media = 사진(기본), /media?filter=video = 동영상
