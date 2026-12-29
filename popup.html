@@ -150,7 +150,11 @@
         </div>
         <div class="line line-num">
           <span>삭제 간격</span>
-          <div class="num"><input type="number" id="deleteDelayMs" min="0" step="50" value="700" /><span>ms</span></div>
+          <div class="num"><input type="number" id="deleteDelayMs" min="0" step="50" value="300" /><span>ms</span></div>
+        </div>
+        <div class="line line-num">
+          <span>동시 삭제</span>
+          <div class="num"><input type="number" id="concurrency" min="1" max="8" value="3" /><span>개씩</span></div>
         </div>
         <div class="line line-num">
           <span>총 삭제 상한</span>

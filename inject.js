@@ -256,6 +256,61 @@
     return origSetHeader.apply(this, arguments);
   };
 
+  // ------------------------------------------------ x-client-transaction-id 생성
+  // X 는 요청마다 새 x-client-transaction-id 를 만든다. 한 번 잡은 값을 재사용하면
+  // 서버가 200 OK 만 주고 실제로는 처리하지 않는다(삭제가 안 됨). 그래서 웹앱이
+  // 내보내는 생성 함수(host, url, method) => id 를 찾아 매 요청마다 새로 만든다.
+  let tidFnPromise = null;
+  function findTidFn() {
+    if (tidFnPromise) return tidFnPromise;
+    tidFnPromise = (async () => {
+      const urls = performance
+        .getEntriesByType('resource')
+        .map((e) => e.name)
+        .filter((n) => /\/startup-dynamic-[\w-]+\.js(\?|$)/.test(n));
+      for (const u of urls) {
+        try {
+          const mod = await import(u);
+          for (const v of Object.values(mod)) {
+            if (typeof v !== 'function') continue;
+            const src = Function.prototype.toString.call(v);
+            if (/new URL\(\w+,`https:\/\/\$\{\w+\}`\)/.test(src) && /toUpperCase/.test(src)) return v;
+          }
+        } catch (e) {
+          /* 다음 후보 */
+        }
+      }
+      return null;
+    })();
+    tidFnPromise.then((fn) => {
+      if (!fn) tidFnPromise = null; // 아직 번들이 안 떴으면 다음에 다시 찾는다
+    });
+    return tidFnPromise;
+  }
+
+  window.addEventListener('message', async (ev) => {
+    if (ev.source !== window) return;
+    const d = ev.data;
+    if (!d || d.__redCleaner !== 'tid-req') return;
+    let tid = null;
+    try {
+      const fn = await findTidFn();
+      if (fn) {
+        const u = new URL(d.url);
+        tid = await fn(u.hostname, d.url, d.method || 'GET');
+        // 생성기가 실패하면 btoa("e:...") 를 돌려준다. 그런 값은 쓰지 않는다.
+        try {
+          if (tid && atob(tid).startsWith('e:')) tid = null;
+        } catch (e) {
+          /* 정상 id 는 atob 결과가 바이너리라 여기 안 걸린다 */
+        }
+      }
+    } catch (e) {
+      tid = null;
+    }
+    window.postMessage({ __redCleaner: 'tid-res', reqId: d.reqId, tid: tid || null }, '*');
+  });
+
   XHR.send = function () {
     try {
       const info = parseOp(this.__rcUrl);

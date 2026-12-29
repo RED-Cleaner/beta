@@ -27,6 +27,7 @@ const FIELDS = {
     'batchSize',
     'cooldownMinutes',
     'deleteDelayMs',
+    'concurrency',
     'maxDeletions'
   ]
 };

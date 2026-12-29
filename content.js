@@ -63,12 +63,43 @@
     }
   });
 
+  // 매 요청마다 새 x-client-transaction-id 를 MAIN world(inject.js)에 부탁해 만든다.
+  const tidWaiters = new Map();
+  let tidSeq = 0;
+  window.addEventListener('message', (ev) => {
+    if (ev.source !== window) return;
+    const d = ev.data;
+    if (!d || d.__redCleaner !== 'tid-res') return;
+    const w = tidWaiters.get(d.reqId);
+    if (w) {
+      tidWaiters.delete(d.reqId);
+      w(d.tid || null);
+    }
+  });
+  function freshTid(url, method) {
+    return new Promise((resolve) => {
+      const reqId = 'rc' + ++tidSeq;
+      const timer = setTimeout(() => {
+        tidWaiters.delete(reqId);
+        resolve(null);
+      }, 5000);
+      tidWaiters.set(reqId, (tid) => {
+        clearTimeout(timer);
+        resolve(tid);
+      });
+      window.postMessage({ __redCleaner: 'tid-req', reqId, url, method }, '*');
+    });
+  }
+
   // ---------------------------------------------------------------- 상태
 
   const state = {
     running: false,
     starting: false,
     stopRequested: false,
+    userStopped: false,
+    needReload: false,
+    inFlight: 0,
     phase: 'idle', // idle | scanning | deleting | cooldown | ratelimited | done | error
     pass: null,
     scanned: 0,
@@ -160,6 +191,7 @@
     ].join(';');
     stop.addEventListener('click', () => {
       state.stopRequested = true;
+      state.userStopped = true;
       log('중지 요청됨…', 'info');
       paintOverlay();
     });
@@ -384,13 +416,25 @@
       .join(',');
   }
 
+  /** 요청 직전에 새 transaction-id 를 붙인 헤더. 못 만들면 잡아둔 값으로 대신한다. */
+  async function headersFor(session, operation, url, method) {
+    const headers = buildHeaders(session, operation);
+    const tid = await freshTid(url, method);
+    if (tid) headers['x-client-transaction-id'] = tid;
+    else if (!session.__tidWarned) {
+      session.__tidWarned = true;
+      log('새 transaction-id 를 만들지 못해 잡아둔 값을 씁니다. 삭제가 안 되면 x.com 을 새로고침하세요.', 'error');
+    }
+    return headers;
+  }
+
   function buildHeaders(session, operation) {
     const headers = {
       accept: '*/*',
       'accept-language': buildAcceptLanguage(),
       authorization: session.authorization,
       'content-type': 'application/json',
-      'x-csrf-token': session.csrf,
+      'x-csrf-token': getCookie('ct0') || session.csrf,
       'x-twitter-active-user': 'yes',
       'x-twitter-auth-type': 'OAuth2Session',
       'x-twitter-client-language': (navigator.language || 'en').split('-')[0]
@@ -439,7 +483,7 @@
     const url = buildTimelineUrl(entry.url, ctx.userId, ctx.myScreenName, cursor, count);
     const res = await fetch(url, {
       method: 'GET',
-      headers: buildHeaders(ctx.session, entry.op),
+      headers: await headersFor(ctx.session, entry.op, url, 'GET'),
       referrer: ctx.referrer,
       referrerPolicy: 'strict-origin-when-cross-origin',
       mode: 'cors',
@@ -699,10 +743,6 @@
       if (kind === 'tweet' && !cfg.targets.tweets) {
         return { action: 'skip', reason: '대상 아님(퍼블트)', id, kind, silent: true };
       }
-      // 퍼블트는 트윗 탭(/아이디)에 나온 것만 지운다. 전체 탭에 섞여 나온 원글은 건드리지 않는다.
-      if (kind === 'tweet' && pass === 'all') {
-        return { action: 'skip', reason: '퍼블트는 트윗 탭에서만 처리', id, kind, silent: true };
-      }
     }
 
     // ---- 2. 지정 트윗 제외
@@ -806,7 +846,7 @@
     const url = `${location.origin}/i/api/graphql/${queryId}/${operation}`;
     return fetch(url, {
       method: 'POST',
-      headers: buildHeaders(ctx.session, operation),
+      headers: await headersFor(ctx.session, operation, url, 'POST'),
       referrer: ctx.referrer,
       referrerPolicy: 'strict-origin-when-cross-origin',
       mode: 'cors',
@@ -825,7 +865,7 @@
     const url = `https://api.x.com/graphql/${queryId}/${operation}`;
     return fetch(url, {
       method: 'POST',
-      headers: buildHeaders(ctx.session, operation),
+      headers: await headersFor(ctx.session, operation, url, 'POST'),
       referrer: ctx.referrer,
       referrerPolicy: 'strict-origin-when-cross-origin',
       mode: 'cors',
@@ -860,6 +900,15 @@
         return { staleQueryId: true, operation, error: msg };
       }
       return { error: msg };
+    }
+    // 200 OK 라도 실제로 처리됐는지 응답으로 확인한다.
+    // 삭제 성공 응답: { data: { delete_tweet: { tweet_results: { rest_id } } } }
+    const payload = data.data && typeof data.data === 'object' ? Object.values(data.data) : [];
+    if (operation === 'deleteTweetMutation' && !(data.data && data.data.delete_tweet)) {
+      return { error: `삭제 확인 안 됨: ${body.slice(0, 120)}` };
+    }
+    if (payload.length > 0 && payload.every((v) => v === null || v === undefined)) {
+      return { error: `처리 확인 안 됨: ${body.slice(0, 120)}` };
     }
     return { ok: true };
   }
@@ -916,9 +965,18 @@
 
   // ------------------------------------------------------- 배치 스로틀
 
+  let cooldownPromise = null;
   async function maybeCooldown(cfg) {
     if (cfg.dryRun) return;
+    if (cooldownPromise) return cooldownPromise;
     if (state.batchCount < cfg.batchSize) return;
+    cooldownPromise = doCooldown(cfg).finally(() => {
+      cooldownPromise = null;
+    });
+    return cooldownPromise;
+  }
+
+  async function doCooldown(cfg) {
 
     const waitMs = Math.round(cfg.cooldownMinutes * 60 * 1000);
 
@@ -933,17 +991,35 @@
 
     state.cooldownUntil = 0;
     state.batchCount = 0;
-    if (!state.stopRequested) log('대기 종료. 계속합니다.', 'cooldown');
+    reloadAfterWait(cfg);
   }
 
-  async function handleRateLimit(cfg) {
+  /** 긴 대기 뒤엔 X 페이지 상태가 낡아 요청이 안 먹는다. 새로고침 후 이어서 하도록 표시한다. */
+  function reloadAfterWait(cfg) {
+    if (cfg.dryRun || state.stopRequested) return;
+    state.needReload = true;
+    state.stopRequested = true;
+    log('대기 종료. 페이지를 새로고침한 뒤 이어서 진행합니다.', 'cooldown');
+  }
+
+  let rateLimitPromise = null;
+  function handleRateLimit(cfg) {
+    if (!rateLimitPromise) {
+      rateLimitPromise = doRateLimitWait(cfg).finally(() => {
+        rateLimitPromise = null;
+      });
+    }
+    return rateLimitPromise;
+  }
+
+  async function doRateLimitWait(cfg) {
     const waitMs = cfg.rateLimitMinutes * 60 * 1000;
     state.cooldownUntil = Date.now() + waitMs;
     setPhase('ratelimited', `요청 제한(429) · ${cfg.rateLimitMinutes}분 대기`);
     log(`요청 제한에 걸렸습니다. ${cfg.rateLimitMinutes}분 대기합니다.`, 'error');
     await interruptibleSleep(waitMs);
     state.cooldownUntil = 0;
-    if (!state.stopRequested) log('대기 종료. 재시도합니다.', 'info');
+    reloadAfterWait(cfg);
   }
 
   // ------------------------------------------------------------ 설정
@@ -999,7 +1075,13 @@
         Number(raw.cooldownMinutes) ||
         Number(raw.cooldownMaxMinutes) ||
         5,
-      deleteDelayMs: Number(raw.deleteDelayMs) || 700,
+      // 0 도 유효한 값이다 (간격 없이).
+      deleteDelayMs:
+        raw.deleteDelayMs === '' || raw.deleteDelayMs == null || !Number.isFinite(Number(raw.deleteDelayMs))
+          ? 300
+          : Math.max(0, Number(raw.deleteDelayMs)),
+      // 동시에 지울 개수. 너무 크면 429(요청 제한)에 걸린다.
+      concurrency: Math.min(8, Math.max(1, Math.floor(num(raw.concurrency) || 3))),
       maxDeletions: num(raw.maxDeletions),
       dryRun: Boolean(raw.dryRun)
     };
@@ -1016,14 +1098,13 @@
     const passes = [];
     const missing = [];
 
-    // 퍼블트(트윗)는 트윗 탭(/아이디)에서만 지운다. 이미 본 트윗은 seen 으로 걸러지므로
-    // 트윗 탭을 먼저 돌아야 전체 탭에서 건너뛴 원글이 트윗 탭에서 빠지지 않는다.
+    // 트윗 탭 → 전체 탭 → 답글 탭 순서. 이미 본 트윗은 seen 으로 걸러진다.
     if (cfg.targets.tweets) {
       if (have.tweets) passes.push('tweets');
       else missing.push('트윗 탭');
     }
-    // 전체 탭(/all)은 답글용이다. 답글 탭이 놓치는 답글까지 다 들어 있다.
-    if (cfg.targets.replies) {
+    // 전체 탭(/all): 트윗 탭이 빠뜨리는 원글·인용 트윗과 답글까지 다 들어 있다.
+    if (cfg.targets.replies || cfg.targets.tweets) {
       if (have.all) passes.push('all');
       else missing.push('전체 탭(/all)');
     }
@@ -1053,6 +1134,67 @@
 
   // ------------------------------------------------------------ 메인
 
+  /** 트윗 하나를 지우거나 RT 취소한다. 실패하면 몇 번 재시도한다. */
+  async function processDecision(d, cfg, ctx) {
+    const verb = d.kind === 'retweet' ? 'RT 취소' : '삭제';
+    setPhase('deleting', `${verb} 중…`);
+
+    if (cfg.dryRun) {
+      state.deleted += 1;
+      log(`[미리보기] ${verb} 대상 · ${preview(d.tweet)}`, 'delete');
+      return;
+    }
+
+    let attempt = 0;
+    let done = false;
+    while (attempt < 5 && !done && !state.stopRequested) {
+      const r = await removeOne(ctx, d);
+      if (r.rateLimited) {
+        await handleRateLimit(cfg);
+        continue;
+      }
+      if (r.staleQueryId) {
+        // queryId 가 낡았다. X 번들에서 다시 찾아 갱신하고 재시도한다.
+        const before = ctx.session.queryIds[r.operation];
+        const scan = await refreshQueryIds();
+        const after = scan && scan.queryIds && scan.queryIds[r.operation];
+        if (after && after !== before) {
+          ctx.session.queryIds = { ...ctx.session.queryIds, ...scan.queryIds };
+          log(`${r.operation} queryId 를 갱신했습니다 (${before} → ${after}).`, 'info');
+          continue; // 재시도 (attempt 소모 없음)
+        }
+        if (ctx.session.queryIds[r.operation] !== before) continue; // 다른 일꾼이 이미 갱신함
+        attempt += 1;
+        if (attempt >= 5) {
+          state.failed += 1;
+          log(
+            `실패 · ${d.id} — ${r.operation} queryId 를 찾지 못했습니다. ` +
+              `X 웹에서 트윗 하나를 직접 ${verb} 해보면 자동으로 학습합니다.`,
+            'error'
+          );
+        } else {
+          await interruptibleSleep(2000);
+        }
+        continue;
+      }
+      if (r.ok) {
+        state.deleted += 1;
+        state.batchCount += 1;
+        log(`${verb} · ${preview(d.tweet)}${r.alreadyGone ? ' (이미 없음)' : ''}`, 'delete');
+        done = true;
+      } else {
+        attempt += 1;
+        if (attempt >= 5) {
+          state.failed += 1;
+          log(`실패 · ${d.id} — ${r.error}`, 'error');
+        } else {
+          await interruptibleSleep(3000 * attempt);
+        }
+      }
+    }
+    await interruptibleSleep(cfg.deleteDelayMs);
+  }
+
   /** @param {'tweets'|'replies'} op 순회할 타임라인 종류 */
   async function runPass(op, cfg, ctx, seen) {
     let cursor = null;
@@ -1081,13 +1223,14 @@
         return true;
       });
 
-      state.scanned += fresh.length;
+      const isNew = (n) => !ctx.prevSeen.has(tweetId(n.tweet));
+      state.scanned += fresh.filter(isNew).length;
 
       const decisions = [];
       for (const node of fresh) {
         const d = classify(node, cfg, ctx, op);
         if (d.action === 'skip') {
-          if (!d.silent) {
+          if (!d.silent && isNew(node)) {
             state.skipped += 1;
             log(`보존 — ${d.reason} · ${preview(d.tweet)}`, 'skip');
           }
@@ -1107,73 +1250,35 @@
         emptyPages = 0;
       }
 
-      for (const d of decisions) {
-        if (state.stopRequested) return;
-
-        if (cfg.maxDeletions && state.deleted >= cfg.maxDeletions) {
-          log(`최대 삭제 개수(${cfg.maxDeletions})에 도달했습니다.`, 'info');
-          state.stopRequested = true;
-          return;
-        }
-
-        const verb = d.kind === 'retweet' ? 'RT 취소' : '삭제';
-        setPhase('deleting', `${verb} 중…`);
-
-        if (cfg.dryRun) {
-          state.deleted += 1;
-          log(`[미리보기] ${verb} 대상 · ${preview(d.tweet)}`, 'delete');
-        } else {
-          let attempt = 0;
-          let done = false;
-          while (attempt < 5 && !done && !state.stopRequested) {
-            const r = await removeOne(ctx, d);
-            if (r.rateLimited) {
-              await handleRateLimit(cfg);
-              continue;
+      // 여러 개를 동시에 지운다 (cfg.concurrency 개). 각 일꾼은 자기 몫을 지운 뒤
+      // 삭제 간격만큼 쉬고 다음 트윗을 집어 간다.
+      const queue = decisions.slice();
+      const worker = async () => {
+        while (queue.length && !state.stopRequested) {
+          if (cfg.maxDeletions && state.deleted + state.inFlight >= cfg.maxDeletions) {
+            if (state.inFlight === 0 && !state.stopRequested) {
+              log(`최대 삭제 개수(${cfg.maxDeletions})에 도달했습니다.`, 'info');
+              state.stopRequested = true;
             }
-            if (r.staleQueryId) {
-              // queryId 가 낡았다. X 번들에서 다시 찾아 갱신하고 재시도한다.
-              const before = ctx.session.queryIds[r.operation];
-              const scan = await refreshQueryIds();
-              const after = scan && scan.queryIds && scan.queryIds[r.operation];
-              if (after && after !== before) {
-                ctx.session.queryIds = { ...ctx.session.queryIds, ...scan.queryIds };
-                log(`${r.operation} queryId 를 갱신했습니다 (${before} → ${after}).`, 'info');
-                continue; // 재시도 (attempt 소모 없음)
-              }
-              attempt += 1;
-              if (attempt >= 5) {
-                state.failed += 1;
-                log(
-                  `실패 · ${d.id} — ${r.operation} queryId 를 찾지 못했습니다. ` +
-                    `X 웹에서 트윗 하나를 직접 ${verb} 해보면 자동으로 학습합니다.`,
-                  'error'
-                );
-              } else {
-                await interruptibleSleep(2000);
-              }
-              continue;
-            }
-            if (r.ok) {
-              state.deleted += 1;
-              state.batchCount += 1;
-              log(`${verb} · ${preview(d.tweet)}${r.alreadyGone ? ' (이미 없음)' : ''}`, 'delete');
-              done = true;
-            } else {
-              attempt += 1;
-              if (attempt >= 5) {
-                state.failed += 1;
-                log(`실패 · ${d.id} — ${r.error}`, 'error');
-              } else {
-                await interruptibleSleep(3000 * attempt);
-              }
-            }
+            return;
           }
-          await interruptibleSleep(cfg.deleteDelayMs);
+          const d = queue.shift();
+          state.inFlight += 1;
+          try {
+            await processDecision(d, cfg, ctx);
+          } finally {
+            state.inFlight -= 1;
+          }
+          await maybeCooldown(cfg);
         }
-
-        await maybeCooldown(cfg);
+      };
+      const workers = cfg.dryRun ? 1 : Math.min(cfg.concurrency, decisions.length);
+      await Promise.all(Array.from({ length: workers }, worker));
+      if (cfg.maxDeletions && state.deleted >= cfg.maxDeletions && !state.stopRequested) {
+        log(`최대 삭제 개수(${cfg.maxDeletions})에 도달했습니다.`, 'info');
+        state.stopRequested = true;
       }
+      if (state.stopRequested) return;
 
       if (!nextCursor || nextCursor === cursor) {
         log(`[${ctx.label(op)}] 마지막 페이지까지 확인했습니다.`, 'info');
@@ -1184,7 +1289,7 @@
     }
   }
 
-  async function run(rawConfig) {
+  async function run(rawConfig, resume = null) {
     const cfg = normalizeConfig(rawConfig);
 
     if (
@@ -1221,12 +1326,16 @@
         ? `https://x.com/${ready.screenName}/with_replies`
         : `${location.origin}/home`,
       pinnedIds: new Set(),
+      prevSeen: new Set((resume && resume.seen) || []),
       label: (kind) => timelineLabel(kind, session.timelines[kind])
     };
 
     Object.assign(state, {
       running: true,
       stopRequested: false,
+      userStopped: false,
+      needReload: false,
+      inFlight: 0,
       pass: null,
       scanned: 0,
       matched: 0,
@@ -1241,6 +1350,15 @@
     });
     state.log.length = 0;
     logSeq = 0;
+    if (resume) {
+      for (const k of ['scanned', 'matched', 'deleted', 'skipped', 'failed', 'startedAt']) {
+        if (Number.isFinite(resume.stats && resume.stats[k])) state[k] = resume.stats[k];
+      }
+      for (const e of resume.log || []) {
+        state.log.push(e);
+        logSeq += 1;
+      }
+    }
     showOverlay();
 
     const targetNames = [
@@ -1251,13 +1369,14 @@
       cfg.targets.mediaPhoto && '미디어-사진'
     ].filter(Boolean);
 
-    log(`정리 시작 — 대상: ${targetNames.join(', ')}${cfg.dryRun ? ' (미리보기)' : ''}`, 'start');
+    if (resume) log(`새로고침 후 이어서 진행 — ${resume.passIndex + 1}번째 타임라인부터`, 'start');
+    else log(`정리 시작 — 대상: ${targetNames.join(', ')}${cfg.dryRun ? ' (미리보기)' : ''}`, 'start');
     log(`순회할 타임라인: ${passes.map((p) => ctx.label(p)).join(' → ')}`, 'info');
     for (const name of missing) {
       log(`주의: ${name} 타임라인을 못 잡았습니다. 그 탭을 한 번 열고 다시 실행하세요.`, 'error');
     }
     if (!cfg.dryRun) {
-      log(`배치 ${cfg.batchSize}개마다 ${cfg.cooldownMinutes}분 대기`, 'info');
+      log(`배치 ${cfg.batchSize}개마다 ${cfg.cooldownMinutes}분 대기 · 동시 ${cfg.concurrency}개 · 간격 ${cfg.deleteDelayMs}ms`, 'info');
 
       // queryId 는 X 가 배포할 때마다 바뀐다. 시작 전에 번들에서 최신 값을 확보한다.
       setPhase('scanning', 'queryId 확인 중…');
@@ -1277,14 +1396,21 @@
     }
 
     const seen = new Set();
+    let passIndex = resume ? Math.min(resume.passIndex || 0, passes.length) : 0;
 
     try {
-      for (const op of passes) {
+      for (; passIndex < passes.length; passIndex++) {
         if (state.stopRequested) break;
-        await runPass(op, cfg, ctx, seen);
+        await runPass(passes[passIndex], cfg, ctx, seen);
       }
 
       state.pass = null;
+      if (state.needReload && !state.userStopped) {
+        saveResume(rawConfig, passIndex, seen, ctx.prevSeen);
+        setPhase('cooldown', '새로고침 후 이어서 진행');
+        setTimeout(() => location.reload(), 800);
+        return;
+      }
       setPhase('done', state.stopRequested ? '사용자 중지' : '완료');
       log(
         `종료 — 검사 ${state.scanned} · 처리 ${state.deleted} · 보존 ${state.skipped} · 실패 ${state.failed}`,
@@ -1298,7 +1424,80 @@
       state.running = false;
       state.finishedAt = Date.now();
       hideOverlay();
+      // 사용자가 중지를 눌렀으면 마지막으로 페이지를 새로고침해
+      // 지운 트윗이 화면에서 사라지고 다음 실행 때 세션을 새로 잡게 한다.
+      if (state.userStopped) {
+        log('중지 완료 — 페이지를 새로고침합니다.', 'info');
+        setTimeout(() => location.reload(), 600);
+      }
     }
+  }
+
+  // ------------------------------------------------- 새로고침 후 이어하기
+
+  const RESUME_KEY = 'redCleaner.resume';
+
+  function saveResume(rawConfig, passIndex, seen, prevSeen) {
+    try {
+      sessionStorage.setItem(
+        RESUME_KEY,
+        JSON.stringify({
+          savedAt: Date.now(),
+          rawConfig,
+          passIndex,
+          seen: [...new Set([...prevSeen, ...seen])],
+          stats: {
+            scanned: state.scanned,
+            matched: state.matched,
+            deleted: state.deleted,
+            skipped: state.skipped,
+            failed: state.failed,
+            startedAt: state.startedAt
+          },
+          log: state.log.slice(-80)
+        })
+      );
+    } catch (e) {
+      /* 저장 실패 시 이어하기 없이 새로고침만 된다 */
+    }
+  }
+
+  function takeResume() {
+    try {
+      const raw = sessionStorage.getItem(RESUME_KEY);
+      sessionStorage.removeItem(RESUME_KEY);
+      if (!raw) return null;
+      const r = JSON.parse(raw);
+      // 오래된 이어하기 정보는 버린다 (탭을 한참 뒤에 다시 연 경우 등)
+      if (!r || !r.rawConfig || Date.now() - r.savedAt > 10 * 60 * 1000) return null;
+      return r;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  const pendingResume = window === window.top ? takeResume() : null;
+  if (pendingResume) {
+    state.starting = true;
+    // 페이지와 inject.js 가 준비되고 X 가 세션을 다시 보낼 시간을 준다.
+    setTimeout(() => {
+      // 이어하기 대기 중에 사용자가 중지를 눌렀으면 시작하지 않는다.
+      if (state.running || state.stopRequested) {
+        state.starting = false;
+        state.stopRequested = false;
+        return;
+      }
+      run(pendingResume.rawConfig, pendingResume)
+        .catch((err) => {
+          if (state.phase !== 'error') {
+            setPhase('error', err.message);
+            log(err.message, 'error');
+          }
+        })
+        .finally(() => {
+          state.starting = false;
+        });
+    }, 4000);
   }
 
   // --------------------------------------------------------- 메시지 API
@@ -1351,6 +1550,7 @@
 
     if (message.type === 'rc-stop') {
       state.stopRequested = true;
+      if (state.running) state.userStopped = true;
       if (state.running) log('중지 요청됨…', 'info');
       sendResponse({ ok: true });
       return false;
